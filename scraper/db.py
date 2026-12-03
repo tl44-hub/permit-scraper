@@ -1,4 +1,4 @@
-import aiosqlite, datetime, hashlib, json, csv, os
+import aiosqlite, datetime, hashlib, json, csv, os, re
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS records (
@@ -15,6 +15,18 @@ COLS = ["source_id", "record_id", "category", "jurisdiction", "address", "event_
         "status", "description", "party", "amount", "url"]
 
 
+def slug(s):
+    """'San Francisco, CA' -> 'san-francisco-ca' (used for per-city folder names)."""
+    return re.sub(r"[^a-z0-9]+", "-", (s or "unknown").lower()).strip("-") or "unknown"
+
+
+def csv_safe(v):
+    """Stop text like '=HYPERLINK(...)' from running as a formula when a customer opens a CSV in Excel."""
+    if isinstance(v, str) and (v[:1] in ("=", "+", "@") or re.match(r"^-[A-Za-z(]", v)):
+        return "'" + v
+    return v
+
+
 def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
 
@@ -27,6 +39,7 @@ async def open_db(path):
 
 
 async def upsert(db, rec):
+    """Returns 'new', 'changed' or 'same'. Keeps first_seen so history survives across runs."""
     ts = now()
     h = hashlib.sha1(json.dumps([rec[c] for c in COLS], sort_keys=True).encode()).hexdigest()
     cur = await db.execute("SELECT content_hash FROM records WHERE source_id=? AND record_id=?",
@@ -50,18 +63,19 @@ async def upsert(db, rec):
 
 
 async def export_csv(db, out_dir, run_started):
-    os.makedirs(out_dir, exist_ok=True)
-    cur = await db.execute("SELECT DISTINCT category FROM records")
-    cats = [r[0] for r in await cur.fetchall()]
-    for cat in cats:
+    """Raw CSVs, one folder per city: by_city/<city>/<category>_all.csv and <category>_new_this_run.csv."""
+    cur = await db.execute("SELECT DISTINCT jurisdiction, category FROM records")
+    for jur, cat in await cur.fetchall():
+        folder = os.path.join(out_dir, "by_city", slug(jur))
+        os.makedirs(folder, exist_ok=True)
         for name, where, args in [
-            (f"{cat}_all.csv", "category=?", (cat,)),
-            (f"{cat}_new_this_run.csv", "category=? AND first_seen>=?", (cat, run_started)),
+            (f"{cat}_all.csv", "jurisdiction=? AND category=?", (jur, cat)),
+            (f"{cat}_new_this_run.csv", "jurisdiction=? AND category=? AND first_seen>=?", (jur, cat, run_started)),
         ]:
-            cur = await db.execute(
+            cur2 = await db.execute(
                 f"SELECT {','.join(COLS)},first_seen FROM records WHERE {where} ORDER BY event_date DESC", args)
-            rows = await cur.fetchall()
-            with open(os.path.join(out_dir, name), "w", newline="", encoding="utf-8-sig") as f:
+            rows = await cur2.fetchall()
+            with open(os.path.join(folder, name), "w", newline="", encoding="utf-8-sig") as f:  # Excel-friendly
                 w = csv.writer(f)
                 w.writerow(COLS + ["first_seen"])
-                w.writerows(rows)
+                w.writerows([[csv_safe(v) for v in r] for r in rows])
